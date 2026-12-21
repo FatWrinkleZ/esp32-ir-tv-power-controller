@@ -1,0 +1,15 @@
+CONFIG_IDF_TARGET="esp32"
+
+# Keep UART0 quiet: only SWTV lines from the app (ROM boot text can't be avoided).
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+
+# Console stays on UART0 at 115200 (same port/baud as the command protocol).
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+
+# No radios: the top-level CMakeLists sets COMPONENTS main, so the Wi-Fi and
+# Bluetooth components are not built or linked at all (nothing to disable here).
+
+# Faster boot so the board answers soon after a DTR/RTS reset.
+CONFIG_BOOTLOADER_SKIP_VALIDATE_ON_POWER_ON=y

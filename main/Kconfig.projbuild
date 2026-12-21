@@ -1,0 +1,41 @@
+menu "SWTV IR transmitter"
+
+    config SWTV_IR_GPIO
+        int "IR LED GPIO"
+        range 0 33
+        default 4
+        help
+            GPIO that drives the IR LED (directly or through an NPN transistor).
+
+    config SWTV_IR_REPEATS
+        int "Frames sent per command"
+        range 1 5
+        default 3
+        help
+            Each command is sent as this many full Samsung32 frames, ~46 ms apart,
+            because Samsung TVs sometimes miss a single frame.
+
+    config SWTV_TEST_AUTOSEND
+        bool "Test mode: send POWER_ON repeatedly by itself"
+        default n
+        help
+            For testing away from the PC: sends POWER_ON every
+            SWTV_TEST_INTERVAL_S seconds and blinks the status LED each time.
+            Serial commands still work. Turn this off for normal use.
+
+    config SWTV_TEST_INTERVAL_S
+        int "Test mode interval (seconds)"
+        depends on SWTV_TEST_AUTOSEND
+        range 1 60
+        default 5
+
+    config SWTV_TEST_LED_GPIO
+        int "Test mode status LED GPIO (-1 = none)"
+        depends on SWTV_TEST_AUTOSEND
+        range -1 33
+        default 2
+        help
+            On-board LED blinked at each test send. GPIO 2 is the blue LED on
+            most ESP32 DevKit boards.
+
+endmenu
