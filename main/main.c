@@ -1,8 +1,9 @@
 /*
- * SWTV: USB-serial controlled Samsung IR transmitter.
+ * SWTV: USB-serial controlled TV IR transmitter (Samsung, LG, Sony).
  *
  * UART0 @ 115200 8N1, one ASCII command per line (\n or \r\n), case-insensitive.
  * Every reply is one line beginning with "SWTV " so the PC can skip boot noise.
+ * The selected TV brand ("settv") is stored in NVS and survives power cycles.
  * See README.md for the full protocol.
  */
 #include <ctype.h>
@@ -15,29 +16,50 @@
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_app_desc.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 #include "sdkconfig.h"
-#include "ir_samsung.h"
+#include "ir_tx.h"
 
 #define SWTV_PROTOCOL_VERSION 1
 #define SWTV_UART             UART_NUM_0
 #define SWTV_BAUD             115200
 #define SWTV_LINE_MAX         64
+#define SWTV_NVS_NS           "swtv"
+#define SWTV_NVS_KEY_TV       "tv"
 
-// Command name -> Samsung32 code (LIRC/IRremote notation, sent MSB first).
+// Index into each TV profile's codes[] for the IR commands.
+enum { CMD_ON, CMD_OFF, CMD_TOGGLE, CMD_HDMI1, CMD_HDMI2, CMD_HDMI3, CMD_HDMI4, CMD_COUNT };
+static const char *const k_cmd_names[CMD_COUNT] = {
+    "on", "off", "toggle", "hdmi1", "hdmi2", "hdmi3", "hdmi4",
+};
+
+// One profile per TV brand. Codes are in LIRC/IRremote notation, sent MSB first;
+// 0 = not available for that brand (the command replies "SWTV error unsupported").
 typedef struct {
     const char *name;
-    uint32_t code;
-} ir_command_t;
+    ir_proto_t proto;
+    uint32_t codes[CMD_COUNT];
+} tv_profile_t;
 
-static const ir_command_t k_commands[] = {
-    { "on",     0xE0E09966 },  // POWER_ON  (discrete)
-    { "off",    0xE0E019E6 },  // POWER_OFF (discrete)
-    { "toggle", 0xE0E040BF },  // POWER     (toggle)
-    { "hdmi1",  0xE0E09768 },
-    { "hdmi2",  0xE0E07D82 },
-    { "hdmi3",  0xE0E043BC },
-    { "hdmi4",  0xE0E0A35C },
+static const tv_profile_t k_tvs[] = {
+    // Samsung32. "on" is verified on a UN65MU6300; the rest are commonly cited.
+    { "samsung", IR_PROTO_SAMSUNG32, {
+        0xE0E09966, 0xE0E019E6, 0xE0E040BF,                // on, off, toggle
+        0xE0E09768, 0xE0E07D82, 0xE0E043BC, 0xE0E0A35C }}, // hdmi1-4
+    // NEC, address 0x04. Commonly cited LG codes, not yet verified on a TV.
+    { "lg", IR_PROTO_NEC, {
+        0x20DF23DC, 0x20DFA35C, 0x20DF10EF,                // on, off, toggle
+        0x20DF738C, 0x20DF33CC, 0x20DF9768, 0x20DF5BA4 }}, // hdmi1-4
+    // Sony SIRC-12, device 1 (TV). HDMI inputs need 15-bit codes: not supported yet.
+    { "sony", IR_PROTO_SONY12, {
+        0x750, 0xF50, 0xA90,                               // on, off, toggle
+        0, 0, 0, 0 }},
 };
+#define TV_COUNT (sizeof(k_tvs) / sizeof(k_tvs[0]))
+
+static volatile int s_tv = 0;  // index into k_tvs; default samsung
 
 static void reply(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void reply(const char *fmt, ...)
@@ -59,11 +81,71 @@ static void reply(const char *fmt, ...)
 
 static void send_ir(uint32_t code, const char *ok_word)
 {
-    if (ir_samsung_send(code, CONFIG_SWTV_IR_REPEATS) == ESP_OK) {
+    if (ir_tx_send(k_tvs[s_tv].proto, code, CONFIG_SWTV_IR_REPEATS) == ESP_OK) {
         reply("SWTV ok %s", ok_word);
     } else {
         reply("SWTV error ir");
     }
+}
+
+// Load the saved TV brand from NVS (keeps the default if none or unknown).
+static void load_tv(void)
+{
+    nvs_handle_t h;
+    char name[16];
+    size_t len = sizeof(name);
+    if (nvs_open(SWTV_NVS_NS, NVS_READONLY, &h) != ESP_OK) {
+        return;  // nothing saved yet
+    }
+    if (nvs_get_str(h, SWTV_NVS_KEY_TV, name, &len) == ESP_OK) {
+        for (int i = 0; i < (int)TV_COUNT; i++) {
+            if (strcmp(name, k_tvs[i].name) == 0) {
+                s_tv = i;
+            }
+        }
+    }
+    nvs_close(h);
+}
+
+static esp_err_t save_tv(int idx)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(SWTV_NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_str(h, SWTV_NVS_KEY_TV, k_tvs[idx].name);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
+
+static void handle_settv(const char *name)
+{
+    for (int i = 0; i < (int)TV_COUNT; i++) {
+        if (strcmp(name, k_tvs[i].name) == 0) {
+            if (save_tv(i) != ESP_OK) {
+                reply("SWTV error nvs");
+                return;
+            }
+            s_tv = i;
+            reply("SWTV ok settv %s", k_tvs[i].name);
+            return;
+        }
+    }
+    reply("SWTV error unknown tv");
+}
+
+static void handle_tvlist(void)
+{
+    char out[64] = "SWTV tvs";
+    for (int i = 0; i < (int)TV_COUNT; i++) {
+        strlcat(out, " ", sizeof(out));
+        strlcat(out, k_tvs[i].name, sizeof(out));
+    }
+    reply("%s", out);
 }
 
 // Lowercase, trim, and collapse runs of whitespace into a single space (in place).
@@ -110,14 +192,39 @@ static void handle_line(char *line)
         reply("SWTV pong %d", SWTV_PROTOCOL_VERSION);
         return;
     }
-    for (size_t i = 0; i < sizeof(k_commands) / sizeof(k_commands[0]); i++) {
-        if (strcmp(line, k_commands[i].name) == 0) {
-            send_ir(k_commands[i].code, k_commands[i].name);
+    if (strncmp(line, "settv ", 6) == 0) {
+        handle_settv(line + 6);
+        return;
+    }
+    if (strcmp(line, "version") == 0) {
+        // Firmware version: release tag without the "v" in CI builds (from version.txt),
+        // or `git describe` output in local builds.
+        reply("SWTV version %s", esp_app_get_description()->version);
+        return;
+    }
+    if (strcmp(line, "gettv") == 0) {
+        reply("SWTV tv %s", k_tvs[s_tv].name);
+        return;
+    }
+    if (strcmp(line, "tvlist") == 0) {
+        handle_tvlist();
+        return;
+    }
+    for (int i = 0; i < CMD_COUNT; i++) {
+        if (strcmp(line, k_cmd_names[i]) == 0) {
+            uint32_t code = k_tvs[s_tv].codes[i];
+            if (code == 0) {
+                reply("SWTV error unsupported");
+            } else {
+                send_ir(code, k_cmd_names[i]);
+            }
             return;
         }
     }
+    // raw: any code in the current TV's protocol (Sony: 12-bit, max FFF).
     uint32_t code;
-    if (strncmp(line, "raw ", 4) == 0 && parse_hex32(line + 4, &code)) {
+    if (strncmp(line, "raw ", 4) == 0 && parse_hex32(line + 4, &code) &&
+            (k_tvs[s_tv].proto != IR_PROTO_SONY12 || code <= 0xFFF)) {
         send_ir(code, "raw");
         return;
     }
@@ -138,7 +245,8 @@ static void test_autosend_task(void *arg)
         if (led >= 0) {
             gpio_set_level(led, 1);  // LED on while the IR frames go out
         }
-        esp_err_t err = ir_samsung_send(0xE0E09966, CONFIG_SWTV_IR_REPEATS);  // POWER_ON
+        const tv_profile_t *tv = &k_tvs[s_tv];
+        esp_err_t err = ir_tx_send(tv->proto, tv->codes[CMD_ON], CONFIG_SWTV_IR_REPEATS);
         if (led >= 0) {
             gpio_set_level(led, 0);
         }
@@ -161,7 +269,19 @@ void app_main(void)
     ESP_ERROR_CHECK(uart_driver_install(SWTV_UART, 512, 0, 0, NULL, 0));
     ESP_ERROR_CHECK(uart_param_config(SWTV_UART, &cfg));
 
-    if (ir_samsung_init(CONFIG_SWTV_IR_GPIO) != ESP_OK) {
+    // NVS holds the selected TV brand. Reformat it if it is from an incompatible layout.
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        err = nvs_flash_init();
+    }
+    if (err == ESP_OK) {
+        load_tv();
+    } else {
+        reply("SWTV error nvs");
+    }
+
+    if (ir_tx_init(CONFIG_SWTV_IR_GPIO) != ESP_OK) {
         reply("SWTV error ir init");
     }
 
